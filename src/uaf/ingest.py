@@ -25,12 +25,18 @@ _SIZE = re.compile(r"^[0-9]{1,5}$")
 
 
 def _replay(pending):
-    """Decide the fault of every admitted event."""
+    """Decide the fault of every admitted event.
+
+    Events replay in ascending sequence order, ties broken by arrival (line)
+    order.  The liveness token is the ``(pool, pointer)`` pair: the same token
+    in two pools names two different pointers.
+    """
     faults = ["clean"] * len(pending)
+    order = sorted(range(len(pending)), key=lambda seat: (pending[seat]["seq"], seat))
     alive = {}
-    for seat in range(len(pending)):
+    for seat in order:
         item = pending[seat]
-        token = item["ptr"]
+        token = (item["pool"], item["ptr"])
         if item["op"] == "alloc":
             if token in alive:
                 faults[seat] = "double_alloc"
@@ -56,7 +62,7 @@ def read(lines, tally=None):
         refused[code] = refused.get(code, 0) + 1
 
     for line in lines:
-        tally.charge(2)
+        tally.charge(1)
         parts = line.strip().split(":")
         if len(parts) != 5:
             refuse("bad_shape")
@@ -71,7 +77,7 @@ def read(lines, tally=None):
         if op not in OPS:
             refuse("bad_op")
             continue
-        if not seq_text.isdigit():
+        if not _DEC.match(seq_text):
             refuse("bad_seq")
             continue
         seq = int(seq_text)
@@ -86,10 +92,10 @@ def read(lines, tally=None):
             if size < 1 or size > 65536:
                 refuse("bad_size")
                 continue
-        elif size < 0:
+        elif size_text != "0":
             refuse("bad_size")
             continue
-        tally.charge(3)
+        tally.charge(2)
         pending.append(
             {
                 "id": len(pending),

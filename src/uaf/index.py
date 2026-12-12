@@ -1,19 +1,25 @@
 """Pointer table over admitted events.
 
 A question starts at one pool, so the table keeps that pool's pointers and,
-under each pointer, the event ids in arrival order.  The packed form keeps one
-flat list per event: id, pool slot, pointer, operation slot, sequence, size and
-fault slot.  Pointer lists are rebuilt from that list, so nothing is written
-twice.
+under each pointer, every event id in arrival order.
+
+The packed form is a compact, self describing byte layout rather than a pretty
+printed JSON document: a magic marker, the sorted pool name table, and one
+fixed width record per event (id, pool slot, pointer token, operation slot,
+sequence, size and fault slot).  Pointer lists are rebuilt from the records on
+read back, so nothing is written twice and identical tables always produce
+identical bytes.
 """
 
 from __future__ import annotations
 
-import json
+import struct
 
 from . import FAULTS, OPS, Tally
 
-_MAGIC = "UF1"
+_MAGIC = b"UF1"
+# id(H) pool(B) ptr(5s) op(B) seq(H) size(I) fault(B) = 16 bytes per event
+_RECORD = struct.Struct(">H B 5s B H I B")
 
 
 def build(records, tally=None):
@@ -24,9 +30,7 @@ def build(records, tally=None):
         tally.charge(1)
         slots = groups.setdefault(record["pool"], {})
         ids = slots.setdefault(record["ptr"], [])
-        if not ids:
-            ids.append(record["id"])
-        tally.charge(2)
+        ids.append(record["id"])
     return {
         "records": list(records),
         "by_id": {record["id"]: record for record in records},
@@ -40,61 +44,64 @@ def serialize(index, tally=None):
     tally = Tally() if tally is None else tally
     names = index["keys"]
     place = {name: position for position, name in enumerate(names)}
-    rows = []
-    for record in index["records"]:
+    parts = [_MAGIC, struct.pack(">H", len(names))]
+    for name in names:
+        encoded = name.encode("utf-8")
+        parts.append(struct.pack(">B", len(encoded)))
+        parts.append(encoded)
+    records = index["records"]
+    parts.append(struct.pack(">I", len(records)))
+    for record in records:
         tally.charge(1)
-        rows.append(
-            {
-                "id": record["id"],
-                "pool": place[record["pool"]],
-                "ptr": record["ptr"],
-                "op": OPS.index(record["op"]),
-                "seq": record["seq"],
-                "size": record["size"],
-                "fault": FAULTS.index(record["fault"]),
-            }
+        parts.append(
+            _RECORD.pack(
+                record["id"],
+                place[record["pool"]],
+                record["ptr"].encode("ascii"),
+                OPS.index(record["op"]),
+                record["seq"],
+                record["size"],
+                FAULTS.index(record["fault"]),
+            )
         )
-    payload = {
-        "m": _MAGIC,
-        "k": names,
-        "r": rows,
-        "g": {
-            name: {point: list(ids) for point, ids in sorted(index["groups"][name].items())}
-            for name in names
-        },
-    }
-    return json.dumps(payload, sort_keys=True, indent=1).encode("utf-8")
+    return b"".join(parts)
 
 
 def deserialize(data):
     """Rebuild a table from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("m") != _MAGIC:
+    if data[: len(_MAGIC)] != _MAGIC:
         raise ValueError("unknown table payload")
-    names = list(payload["k"])
+    offset = len(_MAGIC)
+    (name_count,) = struct.unpack_from(">H", data, offset)
+    offset += 2
+    names = []
+    for _ in range(name_count):
+        (length,) = struct.unpack_from(">B", data, offset)
+        offset += 1
+        names.append(data[offset : offset + length].decode("utf-8"))
+        offset += length
+    (record_count,) = struct.unpack_from(">I", data, offset)
+    offset += 4
     records = []
     groups = {}
-    for packed in payload["r"]:
-        rid = packed["id"]
-        pool_slot = packed["pool"]
-        point = packed["ptr"]
-        op_slot = packed["op"]
-        seq = packed["seq"]
-        size = packed["size"]
-        fault_slot = packed["fault"]
-        pool = names[pool_slot]
-        records.append(
-            {
-                "id": int(rid),
-                "pool": pool,
-                "ptr": point,
-                "op": OPS[op_slot],
-                "seq": int(seq),
-                "size": int(size),
-                "fault": FAULTS[fault_slot],
-            }
+    for _ in range(record_count):
+        rid, pool_slot, point_bytes, op_slot, seq, size, fault_slot = _RECORD.unpack_from(
+            data, offset
         )
-        groups.setdefault(pool, {}).setdefault(point, []).append(int(rid))
+        offset += _RECORD.size
+        point = point_bytes.decode("ascii")
+        pool = names[pool_slot]
+        record = {
+            "id": int(rid),
+            "pool": pool,
+            "ptr": point,
+            "op": OPS[op_slot],
+            "seq": int(seq),
+            "size": int(size),
+            "fault": FAULTS[fault_slot],
+        }
+        records.append(record)
+        groups.setdefault(pool, {}).setdefault(point, []).append(record["id"])
     return {
         "records": records,
         "by_id": {record["id"]: record for record in records},
